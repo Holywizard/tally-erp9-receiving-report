@@ -11,7 +11,6 @@ app.use(express.static(path.join(__dirname, 'public')));
 const parser = new XMLParser({ ignoreAttributes: false });
 const cleanXml = (str) => String(str || '').replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '');
 
-// Extract plain text from Tally XML objects like { "#text": "RELIABLE PACKAGING", "@_TYPE": "String" }
 function readVal(field) {
   if (field === undefined || field === null) return '';
   if (typeof field === 'object') {
@@ -20,14 +19,14 @@ function readVal(field) {
   return String(field).trim();
 }
 
-// Allowed items mapped to their report section (case-insensitive lookup)
+// Fixed items in exact display order
 const ALLOWED_ITEMS = new Map([
-  ['super bright chips', { section: 'raw', canonicalName: 'Super bright chips' }],
-  ['silica chips', { section: 'raw', canonicalName: 'silica chips' }],
-  ['pet wash flakes chips-inhouse', { section: 'raw', canonicalName: 'Pet Wash Flakes Chips-Inhouse' }],
-  ['pet wash flakes white chips', { section: 'raw', canonicalName: 'Pet Wash Flakes White Chips' }],
-  ['coal', { section: 'fuel', canonicalName: 'Coal' }],
-  ['furnace oil', { section: 'fuel', canonicalName: 'Furnace Oil' }]
+  ['super bright chips', { section: 'raw', canonicalName: 'Super bright chips', defaultUnit: 'Ton' }],
+  ['silica chips', { section: 'raw', canonicalName: 'silica chips', defaultUnit: 'Ton' }],
+  ['pet wash flakes chips-inhouse', { section: 'raw', canonicalName: 'Pet Wash Flakes Chips-Inhouse', defaultUnit: 'Kg' }],
+  ['pet wash flakes white chips', { section: 'raw', canonicalName: 'Pet Wash Flakes White Chips', defaultUnit: 'Ton' }],
+  ['coal', { section: 'fuel', canonicalName: 'Coal', defaultUnit: 'Kg' }],
+  ['furnace oil', { section: 'fuel', canonicalName: 'Furnace Oil', defaultUnit: 'Kg' }]
 ]);
 
 function toTallyDate(dateObj) {
@@ -43,7 +42,7 @@ function parseQty(raw) {
   const match = text.match(/^(-?\d+(?:\.\d+)?)\s*(.*)$/);
   if (!match) return { num: 0, unit: text };
   return {
-    num: parseFloat(match[1]) || 0,
+    num: Math.abs(parseFloat(match[1]) || 0),
     unit: (match[2] || '').trim()
   };
 }
@@ -124,86 +123,73 @@ app.get('/api/report', async (req, res) => {
 
     const vouchers = await fetchMonthVouchers(fromTally, toTally);
 
-    const supplierMap = new Map();
-    const itemTotalsMap = new Map();
+    // Pre-populate fixed items so every item stays in the report even with zero receipts on the date
+    const itemStateMap = new Map();
+    for (const [key, meta] of ALLOWED_ITEMS.entries()) {
+      const isTonDefault = meta.defaultUnit.toLowerCase() === 'ton';
+      itemStateMap.set(key, {
+        section: meta.section,
+        item: meta.canonicalName,
+        todayKg: 0,
+        monthKg: 0,
+        todaySuppliers: new Set(),
+        preferTon: isTonDefault,
+        fallbackUnit: meta.defaultUnit
+      });
+    }
 
     for (const v of vouchers) {
       if (!v) continue;
-      const vDate = readVal(v.DATE).replace(/-/g, '');
-      const supplier = readVal(v.PARTYLEDGERNAME) || 'Unspecified Supplier';
+
+      const supplier = readVal(v.PARTYLEDGERNAME);
       const vType = readVal(v.VOUCHERTYPENAME).toLowerCase();
 
+      // Skip vouchers without a party/supplier or stock journal entries
+      if (!supplier || vType.includes('journal')) continue;
+
+      const vDate = readVal(v.DATE).replace(/-/g, '');
       const entries = v['ALLINVENTORYENTRIES.LIST'] || v.ALLINVENTORYENTRIES || [];
       const entryList = Array.isArray(entries) ? entries : [entries];
 
       for (const entry of entryList) {
         if (!entry) continue;
         const rawItemName = readVal(entry.STOCKITEMNAME);
-        const itemMeta = ALLOWED_ITEMS.get(rawItemName.toLowerCase());
+        const itemKey = rawItemName.toLowerCase();
+        const itemMeta = ALLOWED_ITEMS.get(itemKey);
         if (!itemMeta) continue;
 
         const isPositive = readVal(entry.ISDEEMEDPOSITIVE).toLowerCase() === 'yes';
-        const isInwardVoucher =
-          isPositive ||
-          vType.includes('purchase') ||
-          vType.includes('receipt') ||
-          vType.includes('journal');
-        if (!isInwardVoucher) continue;
+        const isInwardReceipt =
+          isPositive || vType.includes('purchase') || vType.includes('receipt');
+        if (!isInwardReceipt) continue;
 
         const rawQty = readVal(entry.ACTUALQTY) || readVal(entry.BILLEDQTY);
         const parsedQty = parseQty(rawQty);
         const norm = normalizeToKg(parsedQty.num, parsedQty.unit);
         const isToday = vDate === todayTally;
 
-        const supKey = `${itemMeta.canonicalName.toLowerCase()}|||${supplier.toLowerCase()}`;
-        if (!supplierMap.has(supKey)) {
-          supplierMap.set(supKey, {
-            section: itemMeta.section,
-            item: itemMeta.canonicalName,
-            supplier,
-            todayKg: 0,
-            monthKg: 0,
-            preferTon: norm.isTon,
-            fallbackUnit: norm.unit
-          });
-        }
-        const supRow = supplierMap.get(supKey);
-        supRow.monthKg += norm.value;
-        if (isToday) supRow.todayKg += norm.value;
-        if (norm.isTon) supRow.preferTon = true;
+        const row = itemStateMap.get(itemKey);
+        row.monthKg += norm.value;
+        if (norm.isTon) row.preferTon = true;
 
-        const itemKey = itemMeta.canonicalName.toLowerCase();
-        if (!itemTotalsMap.has(itemKey)) {
-          itemTotalsMap.set(itemKey, {
-            section: itemMeta.section,
-            item: itemMeta.canonicalName,
-            todayKg: 0,
-            monthKg: 0,
-            preferTon: norm.isTon,
-            fallbackUnit: norm.unit
-          });
+        if (isToday && norm.value > 0) {
+          row.todayKg += norm.value;
+          row.todaySuppliers.add(supplier);
         }
-        const itemRow = itemTotalsMap.get(itemKey);
-        itemRow.monthKg += norm.value;
-        if (isToday) itemRow.todayKg += norm.value;
-        if (norm.isTon) itemRow.preferTon = true;
       }
     }
 
-    const supplierRows = Array.from(supplierMap.values()).map((r) => ({
-      section: r.section,
-      item: r.item,
-      supplier: r.supplier,
-      todayReceived: formatQty(r.todayKg, r.preferTon, r.fallbackUnit),
-      monthReceived: formatQty(r.monthKg, r.preferTon, r.fallbackUnit)
-    }));
-
-    const itemSummaryRows = Array.from(itemTotalsMap.values()).map((r) => ({
-      section: r.section,
-      item: r.item,
-      todayReceived: formatQty(r.todayKg, r.preferTon, r.fallbackUnit),
-      monthReceived: formatQty(r.monthKg, r.preferTon, r.fallbackUnit)
-    }));
+    const fixedRows = Array.from(itemStateMap.values()).map((r) => {
+      const hasTodayReceipt = r.todayKg > 0;
+      const supplierText = hasTodayReceipt ? Array.from(r.todaySuppliers).join(', ') : '';
+      return {
+        section: r.section,
+        item: r.item,
+        supplier: supplierText,
+        todayReceived: formatQty(r.todayKg, r.preferTon, r.fallbackUnit),
+        monthReceived: formatQty(r.monthKg, r.preferTon, r.fallbackUnit)
+      };
+    });
 
     const dd = String(targetDate.getDate()).padStart(2, '0');
     const mm = String(targetDate.getMonth() + 1).padStart(2, '0');
@@ -211,44 +197,10 @@ app.get('/api/report', async (req, res) => {
 
     res.json({
       dateDisplay: `${dd}.${mm}.${yyyy}`,
-      rawSupplierRows: supplierRows.filter((r) => r.section === 'raw'),
-      fuelSupplierRows: supplierRows.filter((r) => r.section === 'fuel'),
-      rawItemSummary: itemSummaryRows.filter((r) => r.section === 'raw'),
-      fuelItemSummary: itemSummaryRows.filter((r) => r.section === 'fuel')
-    });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.get('/api/debug-vouchers', async (req, res) => {
-  try {
-    const now = new Date();
-    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
-    const fromTally = toTallyDate(monthStart);
-    const toTally = toTallyDate(now);
-    const vouchers = await fetchMonthVouchers(fromTally, toTally);
-
-    const sample = vouchers.slice(0, 5).map((v) => {
-      const entries = v['ALLINVENTORYENTRIES.LIST'] || v.ALLINVENTORYENTRIES || [];
-      const list = Array.isArray(entries) ? entries : [entries];
-      return {
-        date: readVal(v.DATE),
-        type: readVal(v.VOUCHERTYPENAME),
-        party: readVal(v.PARTYLEDGERNAME),
-        items: list.map((e) => ({
-          item: e && readVal(e.STOCKITEMNAME),
-          qty: e && (readVal(e.ACTUALQTY) || readVal(e.BILLEDQTY)),
-          pos: e && readVal(e.ISDEEMEDPOSITIVE)
-        }))
-      };
-    });
-
-    res.json({
-      fromTally,
-      toTally,
-      totalVouchers: vouchers.length,
-      sample
+      rawSupplierRows: fixedRows.filter((r) => r.section === 'raw'),
+      fuelSupplierRows: fixedRows.filter((r) => r.section === 'fuel'),
+      rawItemSummary: fixedRows.filter((r) => r.section === 'raw'),
+      fuelItemSummary: fixedRows.filter((r) => r.section === 'fuel')
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
