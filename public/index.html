@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Raw Material & Fuel Receiving Report</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 1100px; margin: 2rem auto; padding: 0 1rem; color: #0f172a; background: #f8fafc; }
+    .controls { display: flex; gap: 0.75rem; align-items: center; margin-bottom: 1.5rem; flex-wrap: wrap; }
+    button { padding: 0.55rem 1rem; background: #1d4ed8; color: #fff; border: none; border-radius: 6px; cursor: pointer; font-weight: 600; }
+    h3 { margin: 1.5rem 0 0.5rem; }
+    table { width: 100%; border-collapse: collapse; background: #fff; margin-bottom: 1rem; }
+    th, td { border: 1px solid #cbd5e1; padding: 0.6rem 0.8rem; text-align: left; }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+  <h2>Raw Material & Fuel Receiving Report</h2>
+  <div class="controls">
+    <label>Reporting Date: <input type="date" id="dateInput" /></label>
+    <button onclick="fetchReport()">Refresh from Tally</button>
+    <span id="status"></span>
+  </div>
+
+  <h3>Raw — Supplier-wise Receipt</h3>
+  <table>
+    <thead>
+      <tr>
+        <th>Item</th>
+        <th>Supplier</th>
+        <th>Received on Date</th>
+        <th>Total in Current Month</th>
+      </tr>
+    </thead>
+    <tbody id="rawSupplierBody"></tbody>
+  </table>
+
+  <h3>Fuels — Supplier-wise Receipt</h3>
+  <table>
+    <thead>
+      <tr>
+        <th>Fuel</th>
+        <th>Supplier</th>
+        <th>Received on Date</th>
+        <th>Total in Current Month</th>
+      </tr>
+    </thead>
+    <tbody id="fuelSupplierBody"></tbody>
+  </table>
+
+  <h3>Total Received in Current Month (Item Summary)</h3>
+  <table>
+    <thead>
+      <tr>
+        <th>Category</th>
+        <th>Item</th>
+        <th>Received on Date</th>
+        <th>Total in Current Month</th>
+      </tr>
+    </thead>
+    <tbody id="summaryBody"></tbody>
+  </table>
+
+  <script>
+    const dateInput = document.getElementById('dateInput');
+    const now = new Date();
+    const localIso = now.getFullYear() + '-' +
+      String(now.getMonth() + 1).padStart(2, '0') + '-' +
+      String(now.getDate()).padStart(2, '0');
+    dateInput.value = localIso;
+
+    function esc(val) {
+      return String(val || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+
+    function fillSupplierTable(id, rows, emptyText) {
+      const el = document.getElementById(id);
+      if (!rows || !rows.length) {
+        el.innerHTML = '<tr><td colspan="4">' + esc(emptyText) + '</td></tr>';
+        return;
+      }
+      el.innerHTML = rows.map(function (r) {
+        return '<tr>' +
+          '<td>' + esc(r.item) + '</td>' +
+          '<td>' + esc(r.supplier) + '</td>' +
+          '<td>' + esc(r.todayReceived) + '</td>' +
+          '<td>' + esc(r.monthReceived) + '</td>' +
+        '</tr>';
+      }).join('');
+    }
+
+    async function fetchReport() {
+      const status = document.getElementById('status');
+      status.textContent = 'Fetching from Tally...';
+      try {
+        const res = await fetch('/api/report?date=' + encodeURIComponent(dateInput.value));
+        const data = await res.json();
+        if (data.error) throw new Error(data.error);
+
+        fillSupplierTable('rawSupplierBody', data.rawSupplierRows, 'No raw material receipts found for this month.');
+        fillSupplierTable('fuelSupplierBody', data.fuelSupplierRows, 'No fuel receipts found for this month.');
+
+        const summary = [].concat(
+          (data.rawItemSummary || []).map(function (x) { return Object.assign({ cat: 'Raw' }, x); }),
+          (data.fuelItemSummary || []).map(function (x) { return Object.assign({ cat: 'Fuels' }, x); })
+        );
+
+        const sumEl = document.getElementById('summaryBody');
+        if (!summary.length) {
+          sumEl.innerHTML = '<tr><td colspan="4">No receipts found for the selected items in this month.</td></tr>';
+        } else {
+          sumEl.innerHTML = summary.map(function (s) {
+            return '<tr>' +
+              '<td>' + esc(s.cat) + '</td>' +
+              '<td>' + esc(s.item) + '</td>' +
+              '<td>' + esc(s.todayReceived) + '</td>' +
+              '<td>' + esc(s.monthReceived) + '</td>' +
+            '</tr>';
+          }).join('');
+        }
+
+        status.textContent = 'As on ' + data.dateDisplay;
+      } catch (err) {
+        status.textContent = 'Error: ' + err.message;
+      }
+    }
+
+    fetchReport();
+  </script>
+</body>
+</html>
