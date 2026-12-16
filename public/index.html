@@ -10,56 +10,46 @@
     button { padding: 0.55rem 1rem; background: #1d4ed8; color: #fff; border: none; border-radius: 6px; cursor: pointer; font-weight: 600; }
     h3 { margin: 1.5rem 0 0.5rem; }
     table { width: 100%; border-collapse: collapse; background: #fff; margin-bottom: 1rem; }
-    th, td { border: 1px solid #cbd5e1; padding: 0.6rem 0.8rem; text-align: left; }
-    th { background: #f1f5f9; }
+    th, td { border: 1px solid black; padding: 0.6rem 0.8rem; text-align: left; vertical-align: top; }
+    th { background: yellow; }
   </style>
 </head>
 <body>
   <h2>Raw Material & Fuel Receiving Report</h2>
   <div class="controls">
     <label>Reporting Date: <input type="date" id="dateInput" /></label>
-    <button onclick="fetchReport()">Refresh from Tally</button>
+    <button onclick="fetchReport()">Refresh</button>
+    <button type="button" onclick="copyReport()">Copy Report</button>
     <span id="status"></span>
   </div>
-
-  <h3>Raw — Supplier-wise Receipt</h3>
+<div id="reportArea">
+<div id="reportHeaderNote" style="margin-bottom: 1rem; line-height: 1.5; white-space: pre-line;"></div>
+  
   <table>
     <thead>
       <tr>
-        <th>Item</th>
+        <th>Raw Materials</th>
         <th>Supplier</th>
-        <th>Received on Date</th>
-        <th>Total in Current Month</th>
+        <th>Received on reporting Date</th>
+        <th>Total for the Month</th>
       </tr>
     </thead>
     <tbody id="rawSupplierBody"></tbody>
   </table>
 
-  <h3>Fuels — Supplier-wise Receipt</h3>
+  
   <table>
     <thead>
       <tr>
-        <th>Fuel</th>
+        <th>Fuel Details</th>
         <th>Supplier</th>
-        <th>Received on Date</th>
-        <th>Total in Current Month</th>
+        <th>Received on reporting Date</th>
+        <th>Total for the Month</th>
       </tr>
     </thead>
     <tbody id="fuelSupplierBody"></tbody>
   </table>
-
-  <h3>Total Received in Current Month (Item Summary)</h3>
-  <table>
-    <thead>
-      <tr>
-        <th>Category</th>
-        <th>Item</th>
-        <th>Received on Date</th>
-        <th>Total in Current Month</th>
-      </tr>
-    </thead>
-    <tbody id="summaryBody"></tbody>
-  </table>
+</div>
 
   <script>
     const dateInput = document.getElementById('dateInput');
@@ -70,7 +60,11 @@
     dateInput.value = localIso;
 
     function esc(val) {
-      return String(val || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      return String(val || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/\n/g, '<br>');
     }
 
     function fillSupplierTable(id, rows, emptyText) {
@@ -95,33 +89,60 @@
       try {
         const res = await fetch('/api/report?date=' + encodeURIComponent(dateInput.value));
         const data = await res.json();
+        document.getElementById('reportHeaderNote').textContent = 'Dear Sir,\nPlease find Raw material and Fuel receiving Report as on ' + data.dateDisplay;
         if (data.error) throw new Error(data.error);
 
-        fillSupplierTable('rawSupplierBody', data.rawSupplierRows, 'No raw material receipts found for this month.');
-        fillSupplierTable('fuelSupplierBody', data.fuelSupplierRows, 'No fuel receipts found for this month.');
-
-        const summary = [].concat(
-          (data.rawItemSummary || []).map(function (x) { return Object.assign({ cat: 'Raw' }, x); }),
-          (data.fuelItemSummary || []).map(function (x) { return Object.assign({ cat: 'Fuels' }, x); })
-        );
-
-        const sumEl = document.getElementById('summaryBody');
-        if (!summary.length) {
-          sumEl.innerHTML = '<tr><td colspan="4">No receipts found for the selected items in this month.</td></tr>';
-        } else {
-          sumEl.innerHTML = summary.map(function (s) {
-            return '<tr>' +
-              '<td>' + esc(s.cat) + '</td>' +
-              '<td>' + esc(s.item) + '</td>' +
-              '<td>' + esc(s.todayReceived) + '</td>' +
-              '<td>' + esc(s.monthReceived) + '</td>' +
-            '</tr>';
-          }).join('');
-        }
+        fillSupplierTable('rawSupplierBody', data.rawSupplierRows, 'No raw material records configured.');
+        fillSupplierTable('fuelSupplierBody', data.fuelSupplierRows, 'No fuel records configured.');
 
         status.textContent = 'As on ' + data.dateDisplay;
       } catch (err) {
         status.textContent = 'Error: ' + err.message;
+      }
+    }
+
+async function copyReport() {
+      const status = document.getElementById('status');
+      const area = document.getElementById('reportArea');
+      if (!area) return;
+
+      const plainText = area.innerText.trim();
+      if (!plainText) return;
+
+      // Shrink table to fit content while enforcing a minimum width per cell
+      const styledHtml =
+        '<div style="font-family: system-ui, -apple-system, sans-serif; color: #0f172a;">' +
+        area.innerHTML
+          .replace(/<table>/g, '<table style="display:inline-table;width:auto;border-collapse:collapse;margin-bottom:16px;">')
+          .replace(/<th>/g, '<th style="border:1px solid #cbd5e1;padding:6px 12px;min-width:130px;background:yellow;text-align:left;white-space:nowrap;">')
+          .replace(/<td>/g, '<td style="border:1px solid #cbd5e1;padding:6px 12px;min-width:130px;text-align:left;vertical-align:top;">') +
+        '</div>';
+
+      try {
+        if (navigator.clipboard && window.ClipboardItem) {
+          const item = new ClipboardItem({
+            'text/html': new Blob([styledHtml], { type: 'text/html' }),
+            'text/plain': new Blob([plainText], { type: 'text/plain' })
+          });
+          await navigator.clipboard.write([item]);
+          status.textContent = 'Formatted report copied to clipboard.';
+          return;
+        }
+      } catch (_) {
+        // Fall through to selection copy below
+      }
+
+      try {
+        const range = document.createRange();
+        range.selectNodeContents(area);
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+        document.execCommand('copy');
+        sel.removeAllRanges();
+        status.textContent = 'Report copied to clipboard.';
+      } catch (err) {
+        status.textContent = 'Copy failed: ' + err.message;
       }
     }
 

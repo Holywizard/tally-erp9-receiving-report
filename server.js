@@ -123,7 +123,6 @@ app.get('/api/report', async (req, res) => {
 
     const vouchers = await fetchMonthVouchers(fromTally, toTally);
 
-    // Pre-populate fixed items so every item stays in the report even with zero receipts on the date
     const itemStateMap = new Map();
     for (const [key, meta] of ALLOWED_ITEMS.entries()) {
       const isTonDefault = meta.defaultUnit.toLowerCase() === 'ton';
@@ -132,7 +131,7 @@ app.get('/api/report', async (req, res) => {
         item: meta.canonicalName,
         todayKg: 0,
         monthKg: 0,
-        todaySuppliers: new Set(),
+        todaySupplierQty: new Map(),
         preferTon: isTonDefault,
         fallbackUnit: meta.defaultUnit
       });
@@ -144,7 +143,7 @@ app.get('/api/report', async (req, res) => {
       const supplier = readVal(v.PARTYLEDGERNAME);
       const vType = readVal(v.VOUCHERTYPENAME).toLowerCase();
 
-      // Skip vouchers without a party/supplier or stock journal entries
+      // Exclude outward stock journals or entries without a supplier ledger
       if (!supplier || vType.includes('journal')) continue;
 
       const vDate = readVal(v.DATE).replace(/-/g, '');
@@ -174,14 +173,20 @@ app.get('/api/report', async (req, res) => {
 
         if (isToday && norm.value > 0) {
           row.todayKg += norm.value;
-          row.todaySuppliers.add(supplier);
+          const prevSupKg = row.todaySupplierQty.get(supplier) || 0;
+          row.todaySupplierQty.set(supplier, prevSupKg + norm.value);
         }
       }
     }
 
     const fixedRows = Array.from(itemStateMap.values()).map((r) => {
       const hasTodayReceipt = r.todayKg > 0;
-      const supplierText = hasTodayReceipt ? Array.from(r.todaySuppliers).join(', ') : '';
+      const supplierText = hasTodayReceipt
+        ? Array.from(r.todaySupplierQty.entries())
+            .map(([supName, supKg]) => `${supName} - ${formatQty(supKg, r.preferTon, r.fallbackUnit)}`)
+            .join('\n')
+        : '';
+
       return {
         section: r.section,
         item: r.item,
@@ -198,15 +203,13 @@ app.get('/api/report', async (req, res) => {
     res.json({
       dateDisplay: `${dd}.${mm}.${yyyy}`,
       rawSupplierRows: fixedRows.filter((r) => r.section === 'raw'),
-      fuelSupplierRows: fixedRows.filter((r) => r.section === 'fuel'),
-      rawItemSummary: fixedRows.filter((r) => r.section === 'raw'),
-      fuelItemSummary: fixedRows.filter((r) => r.section === 'fuel')
+      fuelSupplierRows: fixedRows.filter((r) => r.section === 'fuel')
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-app.listen(PORT, () => {
-  console.log('Filtered Receiving Report app running at http://localhost:' + PORT);
+app.listen(PORT, '0.0.0.0', () => {
+  console.log('Filtered Receiving Report app running at http://0.0.0.0:' + PORT);
 });
